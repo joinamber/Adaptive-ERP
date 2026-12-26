@@ -50,7 +50,18 @@ export function isBrowserRequestFromAllowedSite(
 // Request-shape limits
 // ---------------------------------------------------------------------------
 
-export const MODEL = process.env.GROQ_MODEL || 'llama3-8b-8192';
+export const MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+
+/**
+ * gpt-oss models reason before answering. Keep that short so it does not eat
+ * the response budget, and leave the reasoning text out of the reply. Other
+ * models reject these parameters, so they are only sent for gpt-oss.
+ */
+export function reasoningParams(model: string): Record<string, unknown> {
+  return model.startsWith('openai/gpt-oss')
+    ? { reasoning_effort: 'low', include_reasoning: false }
+    : {};
+}
 export const MAX_MESSAGES = 50;
 export const MAX_INPUT_CHARS = 24_000;
 export const MAX_TOKENS_CAP = 2_500;
