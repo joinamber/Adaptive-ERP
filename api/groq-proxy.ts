@@ -1,25 +1,56 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Groq } from 'groq-sdk';
+import {
+  HAS_DURABLE_STORE,
+  MAX_BODY_BYTES,
+  MAX_TOKENS_CAP,
+  MODEL,
+  clamp,
+  isAllowedOrigin,
+  isBrowserRequestFromAllowedSite,
+  isRateLimited,
+  redact,
+  validateMessages,
+} from './_shared/guard';
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY,
 });
 
-// Rate limiting - simple in-memory store (for production, use Redis/DB)
-const rateLimitStore = new Map<string, number[]>();
-const RATE_LIMIT = 10; // requests per minute
-const RATE_WINDOW = 60000; // 1 minute
+function header(req: VercelRequest, name: string): string | undefined {
+  const v = req.headers[name];
+  return Array.isArray(v) ? v[0] : v;
+}
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function setBaseHeaders(res: VercelResponse, origin: string | undefined) {
+  // Echo only an allow-listed origin. A wildcard here would let any website on
+  // the internet spend this project's Groq quota.
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
+  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Max-Age', '86400');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Cache-Control', 'no-store');
+}
 
+export const runtime = 'nodejs';
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const origin = header(req, 'origin');
+  const secFetchSite = header(req, 'sec-fetch-site');
+  setBaseHeaders(res, origin);
+
+  // Preflight is also the client's availability probe (llmService.initialize
+  // treats a 200 as "AI enabled"), so it must answer 200 for allowed callers.
   if (req.method === 'OPTIONS') {
+    if (!isBrowserRequestFromAllowedSite(origin, secFetchSite)) {
+      return res.status(403).json({ error: 'Origin not allowed' });
+    }
     return res.status(200).end();
   }
 
@@ -27,42 +58,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // Rate limiting
-  const clientIP = (req.headers['x-forwarded-for'] as string) || (req.headers['x-real-ip'] as string) || 'unknown';
-  const now = Date.now();
-  const userRequests = rateLimitStore.get(clientIP) || [];
-  const recentRequests = userRequests.filter((time) => now - time < RATE_WINDOW);
-
-  if (recentRequests.length >= RATE_LIMIT) {
-    return res.status(429).json({ error: 'Rate limit exceeded' });
+  if (!isBrowserRequestFromAllowedSite(origin, secFetchSite)) {
+    return res.status(403).json({ error: 'Origin not allowed' });
   }
 
-  recentRequests.push(now);
-  rateLimitStore.set(clientIP, recentRequests);
+  if (!process.env.GROQ_API_KEY) {
+    console.error('Groq proxy: GROQ_API_KEY is not configured');
+    return res.status(503).json({ error: 'Service temporarily unavailable' });
+  }
 
-  // Request size limit (1MB)
-  const contentLength = parseInt((req.headers['content-length'] as string) || '0', 10);
-  if (contentLength > 1024 * 1024) {
+  const contentLength = Number.parseInt(header(req, 'content-length') ?? '0', 10);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
     return res.status(413).json({ error: 'Request too large' });
   }
 
+  // Trust only the leftmost hop Vercel itself appends; x-forwarded-for is
+  // caller-controlled beyond that, so a chain must not widen the quota.
+  const forwarded = (header(req, 'x-forwarded-for') ?? '').split(',')[0].trim();
+  const clientKey = forwarded || header(req, 'x-real-ip') || 'unknown';
+
+  if (await isRateLimited(clientKey)) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ error: 'Rate limit exceeded' });
+  }
+
   try {
-    const { messages, model, temperature, max_tokens, top_p } = req.body || {};
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { messages, temperature, max_tokens, top_p } = body;
 
-    if (!messages || !Array.isArray(messages)) {
-      return res.status(400).json({ error: 'Invalid request format' });
-    }
-
-    if (messages.length > 50) {
-      return res.status(400).json({ error: 'Too many messages' });
+    const invalid = validateMessages(messages);
+    if (invalid) {
+      return res.status(400).json({ error: invalid });
     }
 
     const completion = await groq.chat.completions.create({
-      messages,
-      model: model || 'llama3-8b-8192',
-      temperature: temperature || 0.7,
-      max_tokens: max_tokens || 2500,
-      top_p: top_p || 0.9,
+      messages: messages as Parameters<typeof groq.chat.completions.create>[0]['messages'],
+      // Model is pinned server-side: an attacker must not be able to upgrade
+      // themselves onto a costlier model via the request body.
+      model: MODEL,
+      temperature: clamp(temperature, 0, 1, 0.7),
+      max_tokens: Math.round(clamp(max_tokens, 1, MAX_TOKENS_CAP, MAX_TOKENS_CAP)),
+      top_p: clamp(top_p, 0, 1, 0.9),
     });
 
     return res.status(200).json({
@@ -70,11 +106,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       usage: completion.usage,
     });
   } catch (error) {
-    console.error('Groq API Error:', error);
+    console.error('Groq API Error:', redact(String((error as Error)?.message ?? error)));
     const isProduction = process.env.NODE_ENV === 'production';
-    return res.status(500).json({
+    return res.status(502).json({
       error: 'Service temporarily unavailable',
-      ...(isProduction ? {} : { details: (error as Error).message }),
+      ...(isProduction
+        ? {}
+        : { details: redact(String((error as Error)?.message ?? error)) }),
     });
   }
+}
+
+if (!HAS_DURABLE_STORE) {
+  console.warn(
+    'Groq proxy: no UPSTASH_REDIS_REST_URL/KV_REST_API_URL configured — ' +
+      'rate limiting is per-instance only and will not hold across serverless instances.',
+  );
 }
