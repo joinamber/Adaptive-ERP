@@ -1,14 +1,13 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Groq } from 'groq-sdk';
 import {
-  HAS_DURABLE_STORE,
   MAX_BODY_BYTES,
   MAX_TOKENS_CAP,
   MODEL,
   clamp,
+  checkRateLimit,
   isAllowedOrigin,
   isBrowserRequestFromAllowedSite,
-  isRateLimited,
   redact,
   validateMessages,
 } from './_shared/guard';
@@ -74,12 +73,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // Trust only the leftmost hop Vercel itself appends; x-forwarded-for is
   // caller-controlled beyond that, so a chain must not widen the quota.
+  // null rather than a placeholder when absent: the limiter denies an
+  // unidentifiable caller instead of pooling it with others.
   const forwarded = (header(req, 'x-forwarded-for') ?? '').split(',')[0].trim();
-  const clientKey = forwarded || header(req, 'x-real-ip') || 'unknown';
+  const clientKey = forwarded || header(req, 'x-real-ip') || null;
 
-  if (await isRateLimited(clientKey)) {
-    res.setHeader('Retry-After', '60');
-    return res.status(429).json({ error: 'Rate limit exceeded' });
+  const limit = checkRateLimit(clientKey);
+  if (!limit.ok) {
+    res.setHeader('Retry-After', String(limit.retryAfter));
+    return res.status(429).json({ error: limit.reason });
   }
 
   try {
@@ -115,11 +117,4 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         : { details: redact(String((error as Error)?.message ?? error)) }),
     });
   }
-}
-
-if (!HAS_DURABLE_STORE) {
-  console.warn(
-    'Groq proxy: no UPSTASH_REDIS_REST_URL/KV_REST_API_URL configured — ' +
-      'rate limiting is per-instance only and will not hold across serverless instances.',
-  );
 }

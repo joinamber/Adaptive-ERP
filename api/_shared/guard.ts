@@ -5,7 +5,7 @@
 //   - origin allow-list      -> stops other websites embedding the endpoint
 //   - server-pinned model    -> caller cannot select a costlier model
 //   - clamped sampling args  -> caller cannot request huge completions
-//   - durable rate limit     -> survives serverless instance recycling
+//   - fail-closed limiter    -> denies when the caller cannot be identified
 
 /** Origins permitted to call the proxy. Extend with ALLOWED_ORIGINS (comma-separated). */
 const CANONICAL_ORIGINS = ['https://www.adptv.xyz', 'https://adptv.xyz'];
@@ -92,62 +92,90 @@ export function clamp(value: unknown, lo: number, hi: number, fallback: number):
 // ---------------------------------------------------------------------------
 // Rate limiting
 // ---------------------------------------------------------------------------
+//
+// There is no shared store, so counters live in one serverless instance and do
+// not survive recycling. Two consequences shape this design:
+//
+//   1. A per-IP limit alone is near useless: an attacker rotating source
+//      addresses gets RATE_LIMIT requests per address. So each instance also
+//      holds a global budget across all callers.
+//   2. Anything uncertain is denied rather than allowed. A caller we cannot
+//      identify does not get a free pass into a shared bucket.
+//
+// The limit is therefore per-instance and approximate. Combined with the
+// server-pinned model and the token cap, it bounds spend rather than
+// guaranteeing a global rate.
 
+/** Requests per window from a single caller. */
 export const RATE_LIMIT = Number(process.env.RATE_LIMIT ?? 10);
+
+/**
+ * Requests per window this instance will serve in total, across every caller.
+ * This is the control that actually bounds cost, because it does not depend on
+ * the caller's address being stable or honest.
+ */
+export const INSTANCE_BUDGET = Number(process.env.INSTANCE_BUDGET ?? 60);
+
 export const RATE_WINDOW_SECONDS = 60;
 
-const KV_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
-const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+const WINDOW_MS = RATE_WINDOW_SECONDS * 1000;
+const MAX_TRACKED_CALLERS = 5_000;
 
-export const HAS_DURABLE_STORE = Boolean(KV_URL && KV_TOKEN);
+const callerHits = new Map<string, number[]>();
+let instanceHits: number[] = [];
 
-/** Per-instance fallback. Only as good as the lifetime of one serverless instance. */
-const memoryStore = new Map<string, number[]>();
+export type LimitResult = { ok: true } | { ok: false; reason: string; retryAfter: number };
 
-function memoryRateLimited(key: string): boolean {
-  const now = Date.now();
-  const windowMs = RATE_WINDOW_SECONDS * 1000;
-  const recent = (memoryStore.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (recent.length >= RATE_LIMIT) {
-    memoryStore.set(key, recent);
-    return true;
-  }
-  recent.push(now);
-  memoryStore.set(key, recent);
-  if (memoryStore.size > 10_000) memoryStore.clear(); // bound memory growth
-  return false;
+const within = (times: number[], now: number) => times.filter((t) => now - t < WINDOW_MS);
+
+/** Visible for tests: forget all counters. */
+export function resetRateLimiter(): void {
+  callerHits.clear();
+  instanceHits = [];
 }
 
 /**
- * True when the caller has exceeded the window.
- * Fails open if the store is unreachable: the model pin and token cap already
- * bound the cost of any single request, so a store outage degrades the limit
- * rather than taking the feature down.
+ * Decide whether to serve this request.
+ *
+ * `clientKey` is null when no caller address could be determined. On Vercel
+ * x-forwarded-for is always present, so its absence means the request did not
+ * arrive the way we expect -- denied, rather than grouped with other unknowns
+ * where one bad actor would consume everyone else's allowance.
  */
-export async function isRateLimited(key: string): Promise<boolean> {
-  if (!HAS_DURABLE_STORE) return memoryRateLimited(key);
-
-  const redisKey = `groq-proxy:${key}`;
-  try {
-    const res = await fetch(`${KV_URL}/pipeline`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${KV_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify([
-        ['INCR', redisKey],
-        ['EXPIRE', redisKey, String(RATE_WINDOW_SECONDS), 'NX'],
-      ]),
-      signal: AbortSignal.timeout(2_000),
-    });
-    if (!res.ok) return false;
-    const out = (await res.json()) as Array<{ result?: unknown }>;
-    const count = Number(out?.[0]?.result ?? 0);
-    return count > RATE_LIMIT;
-  } catch {
-    return false;
+export function checkRateLimit(clientKey: string | null): LimitResult {
+  if (!clientKey) {
+    return { ok: false, reason: 'Caller could not be identified', retryAfter: RATE_WINDOW_SECONDS };
   }
+
+  const now = Date.now();
+
+  instanceHits = within(instanceHits, now);
+  if (instanceHits.length >= INSTANCE_BUDGET) {
+    return { ok: false, reason: 'Service is busy', retryAfter: RATE_WINDOW_SECONDS };
+  }
+
+  const hits = within(callerHits.get(clientKey) ?? [], now);
+  if (hits.length >= RATE_LIMIT) {
+    callerHits.set(clientKey, hits);
+    return { ok: false, reason: 'Rate limit exceeded', retryAfter: RATE_WINDOW_SECONDS };
+  }
+
+  // Only a request we are about to serve consumes budget.
+  hits.push(now);
+  callerHits.set(clientKey, hits);
+  instanceHits.push(now);
+
+  // Bound memory. Drop callers with nothing left in the window first; if the
+  // map is still oversized, clear it -- forgetting counters is safe here
+  // because the instance budget above still caps total spend.
+  if (callerHits.size > MAX_TRACKED_CALLERS) {
+    for (const [k, v] of callerHits) {
+      if (within(v, now).length === 0) callerHits.delete(k);
+    }
+    if (callerHits.size > MAX_TRACKED_CALLERS) callerHits.clear();
+  }
+
+  return { ok: true };
 }
 
 // ---------------------------------------------------------------------------
