@@ -29,7 +29,7 @@ export const SettingsModal = () => {
           <Alert>
             <Info className="h-4 w-4" />
             <AlertDescription>
-              AI content generation is now handled securely through Netlify Functions. 
+              AI content generation is now handled securely through a serverless function. 
               The Groq API key is configured as an environment variable on the server 
               and is not exposed to the frontend.
             </AlertDescription>
@@ -55,7 +55,7 @@ export const SettingsModal = () => {
   );
 };
 
-// Legacy function - no longer needed with Netlify Functions
+// Legacy function - no longer needed with the server-side proxy
 export const getGroqSettings = () => {
   return {
     apiKey: '',
