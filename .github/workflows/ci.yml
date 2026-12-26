@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same branch makes an in-flight run irrelevant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned to commit SHAs rather than mutable major tags: a tag
+      # can be repointed by whoever controls the upstream repo, which would run
+      # arbitrary code in this workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Covers src/, vite.config.ts and api/. Note that `npm run build` does
+      # not typecheck -- vite strips types via esbuild without checking them --
+      # so this job is the only thing standing between a type error and a
+      # deploy.
+      - run: npm run typecheck
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # api/ holds the only server-side code and lints clean, so regressions
+      # there are a hard failure.
+      - name: Lint api/ (blocking)
+        run: npx eslint api
+
+      # The repo carries 21 pre-existing eslint errors in src/, so a blocking
+      # full-repo lint would fail every pull request on arrival. Reported but
+      # not enforced; make this blocking once src/ is clean.
+      - name: Lint everything (non-blocking)
+        run: npm run lint
+        continue-on-error: true
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
