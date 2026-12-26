@@ -10,7 +10,7 @@ import {
   isBrowserRequestFromAllowedSite,
   redact,
   validateMessages,
-} from './_shared/guard';
+} from './_shared/guard.js';
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY,
