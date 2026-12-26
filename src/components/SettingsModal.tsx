@@ -37,7 +37,7 @@ export const SettingsModal = () => {
           
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">
-              <strong>Current Model:</strong> Llama 3 8B (Fast)
+              <strong>Current Model:</strong> GPT-OSS 20B (Fast)
             </p>
             <p className="text-sm text-muted-foreground">
               <strong>Status:</strong> Secure server-side configuration
@@ -59,6 +59,6 @@ export const SettingsModal = () => {
 export const getGroqSettings = () => {
   return {
     apiKey: '',
-    model: 'llama3-8b-8192'
+    model: 'openai/gpt-oss-20b'
   };
 };

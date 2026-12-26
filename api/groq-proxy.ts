@@ -8,6 +8,7 @@ import {
   checkRateLimit,
   isAllowedOrigin,
   isBrowserRequestFromAllowedSite,
+  reasoningParams,
   redact,
   validateMessages,
 } from './_shared/guard.js';
@@ -98,6 +99,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // Model is pinned server-side: an attacker must not be able to upgrade
       // themselves onto a costlier model via the request body.
       model: MODEL,
+      ...reasoningParams(MODEL),
       temperature: clamp(temperature, 0, 1, 0.7),
       max_tokens: Math.round(clamp(max_tokens, 1, MAX_TOKENS_CAP, MAX_TOKENS_CAP)),
       top_p: clamp(top_p, 0, 1, 0.9),

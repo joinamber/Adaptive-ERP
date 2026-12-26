@@ -45,7 +45,6 @@ class LLMService {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userMessage }
         ],
-        model: 'llama3-8b-8192',
         temperature: 0.7,
         max_tokens: 2500,
         top_p: 0.9,
